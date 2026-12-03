@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import json
+import time
 
 import psutil
 import websockets
@@ -19,12 +21,15 @@ class GatewaySession:
         self.on_status = on_status
         self.device_label = ""
         self.device_id = ""
+        self._captures: set[asyncio.Task] = set()
+        self._capture_locks: dict[str, asyncio.Lock] = {}
 
     async def run_once(self) -> str:
         """Conecta, autentica e fica no ar até a conexão cair.
 
         Retorna "relink" quando o token foi recusado e "retry" nos demais casos.
         """
+        self.fleet.watch_cameras([])
         self.on_status("Conectando à plataforma…")
         async with websockets.connect(
             WSS,
@@ -75,6 +80,11 @@ class GatewaySession:
                             if isinstance(device, dict) and self._owns(device.get("handy_device_id"))
                         ])
                         self.on_status(f"Conectado. {len(printers)} máquina(s) liberada(s) pela plataforma.")
+                    elif message_type == "camera.watch":
+                        machines = payload.get("machines")
+                        self.fleet.watch_cameras(machines if isinstance(machines, list) else [])
+                    elif message_type == "camera.capture":
+                        self._schedule_capture(send, payload)
                     elif message_type == "command.request":
                         await self._run_command(send, payload)
                     elif message_type == "error":
@@ -89,21 +99,25 @@ class GatewaySession:
                 next_health = loop.time() + 5
                 next_energy = loop.time() + 2
                 sent_state: dict[str, str] = {}
+                last_telemetry = 0.0
                 while True:
                     now = loop.time()
                     if now >= next_config:
                         await send("config.get", {})
                         next_config = now + 60
                     states = self.fleet.snapshot_states()
-                    if now >= next_telemetry or states != sent_state:
+                    changed = states != sent_state
+                    if now >= next_telemetry or (changed and now - last_telemetry >= 3):
                         items = self.fleet.collect_telemetry()
                         if items:
                             await send("printer.telemetry.batch", {"items": items})
                             self.fleet.commit_usage()
                         sent_state = states
+                        last_telemetry = now
                         active = any(state in {"printing", "paused", "running"} for state in states.values())
                         next_telemetry = now + (3 if active else 60)
-                    for message_type, payload in self.fleet.collect_media():
+                    media = await asyncio.to_thread(self.fleet.collect_media)
+                    for message_type, payload in media:
                         await send(message_type, payload)
                     if now >= next_health:
                         await send("handy.health", _health())
@@ -117,18 +131,59 @@ class GatewaySession:
 
             reader_task = asyncio.create_task(reader())
             publisher_task = asyncio.create_task(publisher())
-            done, pending = await asyncio.wait(
-                {reader_task, publisher_task},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            for task in done:
-                exc = task.exception()
-                if exc:
-                    raise exc
-            return outcome
+            try:
+                done, pending = await asyncio.wait(
+                    {reader_task, publisher_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                for task in done:
+                    exc = task.exception()
+                    if exc:
+                        raise exc
+                return outcome
+            finally:
+                for task in list(self._captures):
+                    task.cancel()
+                if self._captures:
+                    await asyncio.gather(*self._captures, return_exceptions=True)
+
+    def _schedule_capture(self, send, payload: dict) -> None:
+        machine_id = str(payload.get("machine_id") or "")
+        request_id = str(payload.get("request_id") or "")
+        try:
+            requested_at = float(payload.get("requested_at"))
+        except (TypeError, ValueError):
+            return
+        if not machine_id or not request_id or requested_at <= 0:
+            return
+        baseline = self.fleet.peek_frame(machine_id)
+        received = asyncio.get_running_loop().time()
+        since_wall = time.time()
+        task = asyncio.create_task(self._finish_capture(
+            send, machine_id, request_id, requested_at, received, since_wall, baseline,
+        ))
+        self._captures.add(task)
+        task.add_done_callback(self._captures.discard)
+
+    async def _finish_capture(self, send, machine_id, request_id, requested_at, received, since_wall, baseline) -> None:
+        lock = self._capture_locks.setdefault(machine_id, asyncio.Lock())
+        async with lock:
+            frame = await asyncio.to_thread(self.fleet.capture_final, machine_id, since_wall, baseline)
+            if not frame:
+                return
+            captured_at = requested_at + (asyncio.get_running_loop().time() - received)
+            try:
+                await send("camera.final", {
+                    "machine_id": machine_id,
+                    "request_id": request_id,
+                    "captured_at": captured_at,
+                    "image_base64": base64.b64encode(frame).decode("ascii"),
+                })
+            except Exception:
+                return
 
     def _owns(self, handy_device_id) -> bool:
         target = str(handy_device_id or "")

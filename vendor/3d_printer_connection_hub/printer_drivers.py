@@ -107,6 +107,7 @@ class BasePrinter:
             'wifi_signal': 0
         })
         self.last_frame = None
+        self.last_frame_at = 0.0
 
     def send_command(self, command, **kwargs):
         pass
@@ -490,7 +491,7 @@ class BambuCameraThread(threading.Thread):
             log_info(f"[{self.ip}] Câmera pelo vídeo de rede.")
             while not self._stop_event.is_set():
                 self._read_rtsp()
-                if self._stop_event.wait(5):
+                if self._stop_event.wait(1):
                     break
             return
         if self._port_open(322) and not shutil.which("ffmpeg"):
@@ -507,16 +508,31 @@ class BambuCameraThread(threading.Thread):
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-rtsp_transport", "tcp",
-                "-i", url, "-an", "-vf", "fps=1",
+                "-i", url, "-an", "-vf", "fps=1,scale=960:-2",
                 "-q:v", "8", "-f", "mjpeg", "pipe:1",
             ],
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
         )
+        stream = proc.stdout
         buf = b""
+        last_read = [time.monotonic()]
+
+        def watchdog():
+            while proc.poll() is None:
+                if self._stop_event.wait(1) or time.monotonic() - last_read[0] > 8:
+                    if proc.poll() is None:
+                        proc.kill()
+                    return
+
+        threading.Thread(target=watchdog, name="camera-watchdog", daemon=True).start()
         try:
-            while not self._stop_event.is_set():
-                chunk = proc.stdout.read(65536)
+            while not self._stop_event.is_set() and stream is not None:
+                try:
+                    chunk = stream.read1(65536)
+                except Exception:
+                    break
+                last_read[0] = time.monotonic()
                 if not chunk:
                     break
                 buf += chunk
@@ -532,8 +548,12 @@ class BambuCameraThread(threading.Thread):
                     self.callback(bytes(buf[start:end + 2]))
                     buf = buf[end + 2:]
         finally:
-            proc.kill()
-            proc.wait(timeout=5)
+            if proc.poll() is None:
+                proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
 
     def _read_mjpeg(self):
         username = "bblp"
@@ -774,6 +794,7 @@ class BambuPrinter(BasePrinter):
         self.lock = threading.Lock()
         self.cam_thread = None
         self.last_frame = None
+        self.last_frame_at = 0.0
         self.metadata_thread = None
         self.current_filename = ""
         self._meta_token = 0
@@ -854,6 +875,7 @@ class BambuPrinter(BasePrinter):
 
     def on_frame(self, frame):
         self.last_frame = frame
+        self.last_frame_at = time.time()
 
     def on_connect(self, client, userdata, flags, rc):
         if rc == 0:

@@ -1,6 +1,8 @@
 """Liga o snapshot da plataforma aos drivers do Hub, sem cadastro local."""
 
 import base64
+import shutil
+import subprocess
 import sys
 import threading
 import time
@@ -43,10 +45,98 @@ def _external_camera_host(info: dict) -> str:
     return _camera_host(str(info.get("external_camera_ip") or ""))
 
 
+_JPEG_BUDGET = 1_000_000
+_JPEG_SOF = {
+    0xC0, 0xC1, 0xC2, 0xC3,
+    0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB,
+    0xCD, 0xCE, 0xCF,
+}
+
+
 def _jpeg_ok(data) -> bool:
     if not isinstance(data, (bytes, bytearray)) or len(data) < 100:
         return False
     return data.startswith(b"\xff\xd8") and data.rfind(b"\xff\xd9") > 20
+
+
+def _jpeg_size(data: bytes) -> tuple[int, int] | None:
+    if len(data) < 4 or not data.startswith(b"\xff\xd8"):
+        return None
+    index = 2
+    limit = len(data)
+    while index + 3 < limit:
+        if data[index] != 0xFF:
+            index += 1
+            continue
+        while index < limit and data[index] == 0xFF:
+            index += 1
+        if index >= limit:
+            return None
+        marker = data[index]
+        index += 1
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if marker == 0xD9 or index + 2 > limit:
+            return None
+        length = int.from_bytes(data[index:index + 2], "big")
+        if length < 2 or index + length > limit:
+            return None
+        if marker in _JPEG_SOF and length >= 7:
+            height = int.from_bytes(data[index + 3:index + 5], "big")
+            width = int.from_bytes(data[index + 5:index + 7], "big")
+            if width > 0 and height > 0:
+                return width, height
+        if marker == 0xDA:
+            return None
+        index += length
+    return None
+
+
+def _transcode_jpeg(data: bytes, width: int, quality: int) -> bytes | None:
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-i", "pipe:0", "-an", "-vf", f"scale={width}:-2",
+                "-q:v", str(quality), "-frames:v", "1", "-f", "mjpeg", "pipe:1",
+            ],
+            input=data,
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0 or not _jpeg_ok(proc.stdout):
+        return None
+    return proc.stdout
+
+
+def _fit_jpeg(data: bytes) -> bytes | None:
+    """Deixa o JPEG em até 960 px de largura e cerca de 1 MB."""
+    raw = bytes(data)
+    if not _jpeg_ok(raw):
+        return None
+    size = _jpeg_size(raw)
+    width = size[0] if size else 0
+    if len(raw) <= _JPEG_BUDGET and 0 < width <= 960:
+        return raw
+    if shutil.which("ffmpeg") is None:
+        return raw if len(raw) <= _JPEG_BUDGET else None
+    target = min(width, 960) if width else 960
+    for quality in (8, 16, 24, 31):
+        fitted = _transcode_jpeg(raw, target, quality)
+        if not fitted or len(fitted) > _JPEG_BUDGET:
+            continue
+        fitted_size = _jpeg_size(fitted)
+        if fitted_size is None or fitted_size[0] <= 960:
+            return fitted
+    if target > 640:
+        fitted = _transcode_jpeg(raw, 640, 24)
+        if fitted and len(fitted) <= _JPEG_BUDGET:
+            return fitted
+    return raw if len(raw) <= _JPEG_BUDGET else None
 
 
 def _png_ok(payload: str) -> bool:
@@ -170,6 +260,7 @@ class PrinterFleet:
     def __init__(self):
         self._lock = threading.Lock()
         self._slots: dict[str, dict] = {}
+        self._watched: set[str] = set()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._poll, name="handy-printers", daemon=True)
         self._thread.start()
@@ -235,6 +326,76 @@ class PrinterFleet:
                     "usage_carry": carry,
                     "usage_pending": None,
                 }
+
+    def watch_cameras(self, machines: list) -> None:
+        wanted = {str(item) for item in machines if str(item)}
+        with self._lock:
+            added = wanted - self._watched
+            self._watched = wanted
+            for machine_id in added:
+                slot = self._slots.get(machine_id)
+                if slot is not None:
+                    slot["camera_hash"] = ""
+
+    def peek_frame(self, machine_id: str):
+        with self._lock:
+            slot = self._slots.get(machine_id)
+            if slot is None:
+                return None
+            if _external_camera_host(slot.get("info") or {}):
+                return slot.get("external_frame")
+            driver = slot.get("driver")
+            return getattr(driver, "last_frame", None) if driver is not None else None
+
+    def capture_final(self, machine_id: str, since_wall: float, baseline) -> bytes | None:
+        """Espera um JPEG capturado depois do pedido e diferente do quadro anterior."""
+        remaining = since_wall + 15 - time.time()
+        if remaining <= 0:
+            return None
+        deadline = time.monotonic() + remaining
+        baseline_hash = sha1(baseline).hexdigest() if _jpeg_ok(baseline) else None
+        rejected: set[str] = set()
+        while time.monotonic() < deadline and not self._stop.is_set():
+            frame = self._candidate_frame(machine_id, since_wall)
+            if _jpeg_ok(frame):
+                digest = sha1(frame).hexdigest()
+                if digest != baseline_hash and digest not in rejected:
+                    fitted = _fit_jpeg(bytes(frame))
+                    if fitted:
+                        return fitted
+                    rejected.add(digest)
+            pause = deadline - time.monotonic()
+            if pause <= 0 or self._stop.wait(min(0.25, pause)):
+                break
+        return None
+
+    def _candidate_frame(self, machine_id: str, since_wall: float):
+        with self._lock:
+            slot = self._slots.get(machine_id)
+            if slot is None:
+                return None
+            info = slot.get("info") or {}
+            driver = slot.get("driver")
+            cached = slot.get("external_frame")
+        host = _external_camera_host(info)
+        if host:
+            fresh = _fetch_external_jpeg(host)
+            if fresh is None:
+                return None
+            if fresh != cached:
+                with self._lock:
+                    current = self._slots.get(machine_id)
+                    if current is not None:
+                        current["external_frame_at"] = time.time()
+                        current["external_frame"] = fresh
+            return fresh
+        if driver is None:
+            return None
+        frame = getattr(driver, "last_frame", None)
+        captured = float(getattr(driver, "last_frame_at", 0) or 0)
+        if _jpeg_ok(frame) and captured > since_wall:
+            return frame
+        return None
 
     def rows(self) -> list[dict]:
         with self._lock:
@@ -344,6 +505,7 @@ class PrinterFleet:
         messages = []
         now = time.time()
         with self._lock:
+            watched = set(self._watched)
             slots = list(self._slots.items())
         for machine_id, slot in slots:
             driver = slot.get("driver")
@@ -356,18 +518,27 @@ class PrinterFleet:
                 if driver is None:
                     continue
                 frame = getattr(driver, "last_frame", None)
-            if isinstance(frame, (bytes, bytearray)) and now - slot["last_camera"] >= 8:
+                if not _jpeg_ok(frame):
+                    frame = None
+            if machine_id in watched and frame is not None and now - slot["last_camera"] >= 8:
                 digest = sha1(frame).hexdigest()
                 if digest != slot["camera_hash"]:
-                    slot["camera_hash"] = digest
-                    slot["last_camera"] = now
-                    messages.append((
-                        "camera.frame",
-                        {
-                            "machine_id": machine_id,
-                            "image_base64": base64.b64encode(frame).decode("ascii"),
-                        },
-                    ))
+                    fitted = _fit_jpeg(bytes(frame))
+                    with self._lock:
+                        current = self._slots.get(machine_id)
+                        still = current is slot and machine_id in self._watched and digest != slot["camera_hash"]
+                        if still:
+                            slot["last_camera"] = now
+                            if fitted:
+                                slot["camera_hash"] = digest
+                    if still and fitted:
+                        messages.append((
+                            "camera.frame",
+                            {
+                                "machine_id": machine_id,
+                                "image_base64": base64.b64encode(fitted).decode("ascii"),
+                            },
+                        ))
             cover = None
             filename = ""
             status = {}
@@ -438,8 +609,11 @@ class PrinterFleet:
                     if slot.get("external_ip") != host:
                         slot["external_ip"] = host
                         slot["external_frame"] = None
+                        slot["external_frame_at"] = 0.0
                         slot["camera_hash"] = ""
                     if frame is not None:
+                        if frame != slot.get("external_frame"):
+                            slot["external_frame_at"] = time.time()
                         slot["external_frame"] = frame
             if self._stop.wait(8):
                 return
