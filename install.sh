@@ -79,7 +79,10 @@ After=network-online.target
 WorkingDirectory=${DEST}
 ExecStart=${DEST}/.venv/bin/python -m aditivahandy
 Restart=on-failure
+KillMode=control-group
+TimeoutStopSec=20
 Environment=PYTHONUNBUFFERED=1
+Environment=HANDY_SUPERVISED=1
 
 [Install]
 WantedBy=default.target

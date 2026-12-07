@@ -1,7 +1,10 @@
 import asyncio
 import base64
 import json
+import math
 import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import psutil
 import websockets
@@ -12,25 +15,172 @@ from .printers import PrinterFleet
 from .protocol import envelope
 from .ups import EnergyMonitor
 
+RETRY_FLOOR = 1800
+RETRY_CAP = 24 * 3600
+
+
+class SessionResult:
+    def __init__(self, action: str, retry_after: float = 0, reason: str = ""):
+        self.action = action
+        self.retry_after = retry_after
+        self.reason = reason
+
+
+def _positive_seconds(number: float) -> float | None:
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return min(number, RETRY_CAP)
+
+
+def parse_retry_after(value, now=None) -> float | None:
+    """Segundos ou data HTTP. NaN, negativo, zero e data inválida não valem."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return _positive_seconds(float(value))
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return _positive_seconds(float(text))
+    except ValueError:
+        pass
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return _positive_seconds((when - current).total_seconds())
+
+
+def enforce_retry(value, now=None) -> float:
+    parsed = parse_retry_after(value, now=now)
+    if parsed is None:
+        return RETRY_FLOOR
+    return min(RETRY_CAP, max(RETRY_FLOOR, parsed))
+
+
+def _header(headers, name: str):
+    if headers is None:
+        return None
+    wanted = name.lower()
+    try:
+        return headers[name]
+    except Exception:
+        pass
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        found = getter(name) or getter(wanted)
+        if found:
+            return found
+    try:
+        for key, item in headers.items():
+            if str(key).lower() == wanted:
+                return item
+    except Exception:
+        return None
+    return None
+
+
+def _body_retry(body):
+    if not isinstance(body, (bytes, bytearray, str)):
+        return None
+    try:
+        data = json.loads(body)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get("retry_after")
+
+
+def _response_parts(exc):
+    response = getattr(exc, "response", None)
+    if response is None:
+        return None, None, None
+    status = getattr(response, "status_code", None)
+    if status is None:
+        status = getattr(response, "status", None)
+    return status, getattr(response, "headers", None), getattr(response, "body", None)
+
+
+def classify_disconnect(exc) -> SessionResult:
+    status, headers, body = _response_parts(exc)
+    if status in (401, 403):
+        return SessionResult("relink", 0, "relink")
+    retry = _header(headers, "Retry-After")
+    if retry is None:
+        retry = _body_retry(body)
+    reason = "handy_disabled" if status == 503 else "unreachable"
+    return SessionResult("retry", enforce_retry(retry), reason)
+
+
+def classify_close(exc) -> SessionResult:
+    received = getattr(exc, "rcvd", None)
+    code = getattr(received, "code", None)
+    reason = getattr(received, "reason", "") or ""
+    if isinstance(reason, bytes):
+        reason = reason.decode("utf-8", "replace")
+    if code == 4001:
+        return SessionResult("relink", 0, "relink")
+    if code == 4003 or reason == "handy_disabled":
+        return SessionResult("retry", RETRY_FLOOR, "handy_disabled")
+    return SessionResult("retry", RETRY_FLOOR, "closed")
+
+
+_HANDSHAKE_ERRORS = tuple(
+    item
+    for item in (
+        getattr(websockets.exceptions, "InvalidStatus", None),
+        getattr(websockets.exceptions, "InvalidStatusCode", None),
+        getattr(websockets.exceptions, "InvalidHandshake", None),
+        getattr(websockets.exceptions, "InvalidURI", None),
+        getattr(websockets.exceptions, "InvalidProxyMessage", None),
+        getattr(websockets.exceptions, "InvalidProxyStatus", None),
+    )
+    if isinstance(item, type)
+)
+
 
 class GatewaySession:
-    def __init__(self, refresh_token: str, fleet: PrinterFleet, on_status):
+    def __init__(self, refresh_token: str, fleet: PrinterFleet, on_status, on_connected=None):
         self.refresh_token = refresh_token
         self.fleet = fleet
         self.energy = EnergyMonitor()
         self.on_status = on_status
+        self.on_connected = on_connected
         self.device_label = ""
         self.device_id = ""
         self._captures: set[asyncio.Task] = set()
+        self._capture_ids: set[str] = set()
         self._capture_locks: dict[str, asyncio.Lock] = {}
 
-    async def run_once(self) -> str:
-        """Conecta, autentica e fica no ar até a conexão cair.
-
-        Retorna "relink" quando o token foi recusado e "retry" nos demais casos.
-        """
+    async def run_once(self) -> SessionResult:
+        """Conecta, autentica e fica no ar até a conexão cair."""
         self.fleet.watch_cameras([])
         self.on_status("Conectando à plataforma…")
+        try:
+            return await self._run_socket()
+        except asyncio.CancelledError:
+            self.fleet.watch_cameras([])
+            raise
+        except websockets.exceptions.ConnectionClosed as exc:
+            self.fleet.watch_cameras([])
+            return classify_close(exc)
+        except _HANDSHAKE_ERRORS as exc:
+            self.fleet.watch_cameras([])
+            return classify_disconnect(exc)
+        except (OSError, TimeoutError, asyncio.TimeoutError):
+            self.fleet.watch_cameras([])
+            return SessionResult("retry", RETRY_FLOOR, "unreachable")
+
+    async def _run_socket(self) -> SessionResult:
         async with websockets.connect(
             WSS,
             additional_headers={"apikey": ANON_KEY},
@@ -39,10 +189,12 @@ class GatewaySession:
             max_size=4_000_000,
         ) as ws:
             authed = asyncio.Event()
-            outcome = "retry"
+            outcome = SessionResult("retry", RETRY_FLOOR, "closed")
+            send_lock = asyncio.Lock()
 
             async def send(message_type: str, payload: dict | None = None) -> None:
-                await ws.send(json.dumps(envelope(message_type, payload)))
+                async with send_lock:
+                    await ws.send(json.dumps(envelope(message_type, payload)))
 
             await send("auth", {"refresh_token": self.refresh_token})
 
@@ -63,10 +215,22 @@ class GatewaySession:
                     elif message_type == "auth.ok":
                         self.device_label = str(payload.get("nickname") or "")
                         self.device_id = str(payload.get("device_id") or "")
+                        if self.on_connected:
+                            self.on_connected()
                         authed.set()
                         self.on_status("Conectado. Recebendo as máquinas da conta.")
                     elif message_type == "auth.error":
-                        outcome = "relink"
+                        reason = str(payload.get("reason") or "")
+                        if reason == "handy_disabled":
+                            self.fleet.watch_cameras([])
+                            outcome = SessionResult(
+                                "retry",
+                                enforce_retry(payload.get("retry_after")),
+                                "handy_disabled",
+                            )
+                            await ws.close(code=4003, reason="handy_disabled")
+                            return
+                        outcome = SessionResult("relink", 0, "relink")
                         await ws.close(code=4001)
                         return
                     elif message_type == "ping":
@@ -157,10 +321,13 @@ class GatewaySession:
             requested_at = float(payload.get("requested_at"))
         except (TypeError, ValueError):
             return
-        if not machine_id or not request_id or requested_at <= 0:
+        if not machine_id or not request_id or not math.isfinite(requested_at) or requested_at <= 0:
             return
+        if request_id in self._capture_ids or len(self._captures) >= 8:
+            return
+        self._capture_ids.add(request_id)
         baseline = self.fleet.peek_frame(machine_id)
-        received = asyncio.get_running_loop().time()
+        received = time.monotonic()
         since_wall = time.time()
         task = asyncio.create_task(self._finish_capture(
             send, machine_id, request_id, requested_at, received, since_wall, baseline,
@@ -171,10 +338,11 @@ class GatewaySession:
     async def _finish_capture(self, send, machine_id, request_id, requested_at, received, since_wall, baseline) -> None:
         lock = self._capture_locks.setdefault(machine_id, asyncio.Lock())
         async with lock:
-            frame = await asyncio.to_thread(self.fleet.capture_final, machine_id, since_wall, baseline)
-            if not frame:
+            result = await asyncio.to_thread(self.fleet.capture_final, machine_id, since_wall, baseline)
+            if not result:
                 return
-            captured_at = requested_at + (asyncio.get_running_loop().time() - received)
+            frame, accepted = result
+            captured_at = requested_at + (accepted - received)
             try:
                 await send("camera.final", {
                     "machine_id": machine_id,

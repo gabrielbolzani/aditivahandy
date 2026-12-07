@@ -268,6 +268,7 @@ class Handler(BaseHTTPRequestHandler):
 def serve(engine, host: str, port: int) -> None:
     Handler.engine = engine
     server = ThreadingHTTPServer((host, port), Handler)
+    serve.server = server
     print(f"{APP_NAME} {APP_VERSION} em http://{host}:{port}", flush=True)
     if host in ("0.0.0.0", "::"):
         print(f"Na própria máquina: http://127.0.0.1:{port}", flush=True)

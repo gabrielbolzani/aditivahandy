@@ -1,4 +1,6 @@
 import json
+import os
+import signal
 import socket
 import threading
 import time
@@ -18,6 +20,73 @@ import subprocess
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 from logger_config import log_info, log_error, log_debug, log_warn
+
+_CAMERA_PROCS = []
+_CAMERA_PROCS_LOCK = threading.Lock()
+
+
+def track_camera_process(proc) -> None:
+    with _CAMERA_PROCS_LOCK:
+        _CAMERA_PROCS.append(proc)
+
+
+def reap_camera_processes() -> None:
+    with _CAMERA_PROCS_LOCK:
+        procs = list(_CAMERA_PROCS)
+        _CAMERA_PROCS.clear()
+    for proc in procs:
+        terminate_camera_process(proc)
+
+
+def terminate_camera_process(proc) -> None:
+    """Encerra só este processo, o grupo que ele abriu, e espera o reap."""
+    if proc is None:
+        return
+    with _CAMERA_PROCS_LOCK:
+        if proc in _CAMERA_PROCS:
+            _CAMERA_PROCS.remove(proc)
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (OSError, ProcessLookupError):
+        try:
+            proc.terminate()
+        except (OSError, ProcessLookupError):
+            return
+    try:
+        proc.wait(timeout=5)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (OSError, ProcessLookupError):
+        try:
+            proc.kill()
+        except (OSError, ProcessLookupError):
+            return
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _open_camera_process(args):
+    kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(args, **kwargs)
+    track_camera_process(proc)
+    return proc
 
 # Bambu Lab Filament Mapping
 BAMBU_FILAMENTS = {
@@ -468,6 +537,8 @@ class BambuCameraThread(threading.Thread):
         self.callback = callback
         self._stop_event = threading.Event()
         self.jpeg_channel = False
+        self._backoff = 1
+        self._last_useful = time.monotonic()
 
     def stop(self):
         self._stop_event.set()
@@ -490,8 +561,9 @@ class BambuCameraThread(threading.Thread):
         if self._port_open(322) and shutil.which("ffmpeg"):
             log_info(f"[{self.ip}] Câmera pelo vídeo de rede.")
             while not self._stop_event.is_set():
+                self._last_useful = time.monotonic()
                 self._read_rtsp()
-                if self._stop_event.wait(1):
+                if self._pause_before_retry():
                     break
             return
         if self._port_open(322) and not shutil.which("ffmpeg"):
@@ -499,30 +571,40 @@ class BambuCameraThread(threading.Thread):
         log_info(f"[{self.ip}] Câmera pelo JPEG da porta 6000.")
         while not self._stop_event.is_set():
             self._read_mjpeg()
-            if self._stop_event.wait(5):
+            if self._pause_before_retry():
                 break
+
+    def _pause_before_retry(self) -> bool:
+        delay = self._backoff
+        self._backoff = min(delay * 2, 30)
+        return self._stop_event.wait(delay)
+
+    def _emit(self, frame) -> None:
+        self._last_useful = time.monotonic()
+        self._backoff = 1
+        self.callback(frame)
 
     def _read_rtsp(self):
         url = f"rtsps://bblp:{self.access_code}@{self.ip}:322/streaming/live/1"
-        proc = subprocess.Popen(
+        proc = _open_camera_process(
             [
                 "ffmpeg", "-hide_banner", "-loglevel", "error",
                 "-rtsp_transport", "tcp",
                 "-i", url, "-an", "-vf", "fps=1,scale=960:-2",
                 "-q:v", "8", "-f", "mjpeg", "pipe:1",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            ]
         )
         stream = proc.stdout
         buf = b""
-        last_read = [time.monotonic()]
+        self._last_useful = time.monotonic()
 
         def watchdog():
-            while proc.poll() is None:
-                if self._stop_event.wait(1) or time.monotonic() - last_read[0] > 8:
-                    if proc.poll() is None:
-                        proc.kill()
+            while proc.poll() is None and not self._stop_event.is_set():
+                if time.monotonic() - self._last_useful > 8:
+                    terminate_camera_process(proc)
+                    return
+                if self._stop_event.wait(1):
+                    terminate_camera_process(proc)
                     return
 
         threading.Thread(target=watchdog, name="camera-watchdog", daemon=True).start()
@@ -532,7 +614,6 @@ class BambuCameraThread(threading.Thread):
                     chunk = stream.read1(65536)
                 except Exception:
                     break
-                last_read[0] = time.monotonic()
                 if not chunk:
                     break
                 buf += chunk
@@ -545,15 +626,10 @@ class BambuCameraThread(threading.Thread):
                         elif start < 0 and len(buf) > 2_000_000:
                             buf = buf[-2:]
                         break
-                    self.callback(bytes(buf[start:end + 2]))
+                    self._emit(bytes(buf[start:end + 2]))
                     buf = buf[end + 2:]
         finally:
-            if proc.poll() is None:
-                proc.kill()
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                pass
+            terminate_camera_process(proc)
 
     def _read_mjpeg(self):
         username = "bblp"
@@ -626,7 +702,7 @@ class BambuCameraThread(threading.Thread):
                             end = packet.rfind(b"\xff\xd9")
                             if start >= 0 and end > start:
                                 self.jpeg_channel = True
-                                self.callback(packet[start:end + 2])
+                                self._emit(packet[start:end + 2])
                     except ssl.SSLWantReadError:
                         continue
                     except Exception as exc:
@@ -829,7 +905,7 @@ class BambuPrinter(BasePrinter):
         thread.start()
 
     def _do_connect(self):
-        log_info(f"[{self.ip}] Conectando ao MQTT e Câmera...")
+        log_info(f"[{self.ip}] Conectando ao MQTT...")
         self.client = mqtt.Client(client_id=f"aditiva-{int(time.time())}")
         self.client.username_pw_set("bblp", self.access_code)
         
@@ -844,29 +920,35 @@ class BambuPrinter(BasePrinter):
         self.client.on_message = self.on_message
         
         try:
-            self.client.connect(self.ip, 8883, 10) 
+            self.client.connect(self.ip, 8883, 10)
             self.client.loop_start()
-            
-            # Aguardar o MQTT estabilizar antes de abrir a câmera (importante para X1C)
-            time.sleep(2)
-            
-            if not self.cam_thread:
-                self.cam_thread = BambuCameraThread(self.ip, self.access_code, self.on_frame)
-                self.cam_thread.start()
         except Exception as e:
             log_error(f"[{self.ip}] Falha na conexão MQTT: {e}")
             self.status['state'] = 'offline'
 
+    def start_camera(self):
+        with self.lock:
+            if self.cam_thread and self.cam_thread.is_alive():
+                return
+            self.cam_thread = BambuCameraThread(self.ip, self.access_code, self.on_frame)
+            self.cam_thread.start()
+
+    def stop_camera(self):
+        with self.lock:
+            thread = self.cam_thread
+            self.cam_thread = None
+        if thread is None:
+            return
+        thread.stop()
+        thread.join(timeout=8)
+
     def stop(self):
         log_info(f"[{self.ip}] Parando serviços Bambu (Threads e MQTT)...")
+        self.stop_camera()
         if self.client:
             try:
                 self.client.loop_stop()
                 self.client.disconnect()
-            except: pass
-        if self.cam_thread:
-            try:
-                self.cam_thread.stop()
             except: pass
         self.connected_flag = False
         self._reset_status()

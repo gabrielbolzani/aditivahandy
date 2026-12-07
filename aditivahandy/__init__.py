@@ -1,4 +1,4 @@
 """AditivaHandy — ponte local entre as impressoras e o AditivaFlow."""
 
 APP_NAME = "AditivaHandy"
-APP_VERSION = "1.4.0"
+APP_VERSION = "1.5.0"

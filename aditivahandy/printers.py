@@ -9,6 +9,7 @@ import time
 import urllib.request
 from hashlib import sha1
 
+from .cameras import CameraHub
 from .config import HUB_DIR
 from .protocol import map_state
 
@@ -262,6 +263,7 @@ class PrinterFleet:
         self._slots: dict[str, dict] = {}
         self._watched: set[str] = set()
         self._stop = threading.Event()
+        self.cameras = CameraHub(self._start_camera, self._stop_camera)
         self._thread = threading.Thread(target=self._poll, name="handy-printers", daemon=True)
         self._thread.start()
         self._camera_thread = threading.Thread(
@@ -271,6 +273,7 @@ class PrinterFleet:
 
     def stop(self) -> None:
         self._stop.set()
+        self.cameras.close()
         with self._lock:
             slots = list(self._slots.values())
             self._slots.clear()
@@ -286,6 +289,7 @@ class PrinterFleet:
 
         with self._lock:
             gone = [machine_id for machine_id in self._slots if machine_id not in incoming]
+            replaced = []
             for machine_id in gone:
                 self._stop_driver(self._slots.pop(machine_id).get("driver"))
 
@@ -296,6 +300,7 @@ class PrinterFleet:
                 if current and current["finger"] == finger:
                     current["info"] = item
                     continue
+                replaced.append(machine_id)
                 carry = 0.0
                 if current:
                     carry = self._unsent_hours(current)
@@ -326,6 +331,11 @@ class PrinterFleet:
                     "usage_carry": carry,
                     "usage_pending": None,
                 }
+        for machine_id in gone:
+            self.cameras.mark_stopped(machine_id)
+        for machine_id in replaced:
+            self.cameras.mark_stopped(machine_id)
+        self.cameras.sync()
 
     def watch_cameras(self, machines: list) -> None:
         wanted = {str(item) for item in machines if str(item)}
@@ -336,6 +346,31 @@ class PrinterFleet:
                 slot = self._slots.get(machine_id)
                 if slot is not None:
                     slot["camera_hash"] = ""
+        self.cameras.replace_platform(wanted)
+
+    def _start_camera(self, machine_id: str) -> bool:
+        with self._lock:
+            slot = self._slots.get(machine_id)
+            if slot is None:
+                return False
+            host = _external_camera_host(slot.get("info") or {})
+            driver = slot.get("driver")
+            if host:
+                slot["external_live"] = True
+                return True
+        if driver is not None and hasattr(driver, "start_camera"):
+            driver.start_camera()
+            return True
+        return False
+
+    def _stop_camera(self, machine_id: str) -> None:
+        with self._lock:
+            slot = self._slots.get(machine_id)
+            driver = slot.get("driver") if slot else None
+            if slot is not None:
+                slot["external_live"] = False
+        if driver is not None and hasattr(driver, "stop_camera"):
+            driver.stop_camera()
 
     def peek_frame(self, machine_id: str):
         with self._lock:
@@ -347,27 +382,36 @@ class PrinterFleet:
             driver = slot.get("driver")
             return getattr(driver, "last_frame", None) if driver is not None else None
 
-    def capture_final(self, machine_id: str, since_wall: float, baseline) -> bytes | None:
-        """Espera um JPEG capturado depois do pedido e diferente do quadro anterior."""
-        remaining = since_wall + 15 - time.time()
-        if remaining <= 0:
+    def capture_final(self, machine_id: str, since_wall: float, baseline):
+        """Espera um JPEG capturado depois do pedido e diferente do quadro anterior.
+
+        Devolve (jpeg, instante monotônico da captura) ou None.
+        """
+        token = f"capture:{time.monotonic_ns()}"
+        self.cameras.acquire(machine_id, token)
+        try:
+            remaining = since_wall + 15 - time.time()
+            if remaining <= 0:
+                return None
+            deadline = time.monotonic() + remaining
+            baseline_hash = sha1(baseline).hexdigest() if _jpeg_ok(baseline) else None
+            rejected: set[str] = set()
+            while time.monotonic() < deadline and not self._stop.is_set():
+                frame = self._candidate_frame(machine_id, since_wall)
+                if _jpeg_ok(frame):
+                    digest = sha1(frame).hexdigest()
+                    if digest != baseline_hash and digest not in rejected:
+                        accepted = time.monotonic()
+                        fitted = _fit_jpeg(bytes(frame))
+                        if fitted:
+                            return fitted, accepted
+                        rejected.add(digest)
+                pause = deadline - time.monotonic()
+                if pause <= 0 or self._stop.wait(min(0.25, pause)):
+                    break
             return None
-        deadline = time.monotonic() + remaining
-        baseline_hash = sha1(baseline).hexdigest() if _jpeg_ok(baseline) else None
-        rejected: set[str] = set()
-        while time.monotonic() < deadline and not self._stop.is_set():
-            frame = self._candidate_frame(machine_id, since_wall)
-            if _jpeg_ok(frame):
-                digest = sha1(frame).hexdigest()
-                if digest != baseline_hash and digest not in rejected:
-                    fitted = _fit_jpeg(bytes(frame))
-                    if fitted:
-                        return fitted
-                    rejected.add(digest)
-            pause = deadline - time.monotonic()
-            if pause <= 0 or self._stop.wait(min(0.25, pause)):
-                break
-        return None
+        finally:
+            self.cameras.release(machine_id, token)
 
     def _candidate_frame(self, machine_id: str, since_wall: float):
         with self._lock:
@@ -599,6 +643,7 @@ class PrinterFleet:
                 targets = [
                     (machine_id, _external_camera_host(slot.get("info") or {}))
                     for machine_id, slot in self._slots.items()
+                    if slot.get("external_live")
                 ]
             for machine_id, host in targets:
                 frame = _fetch_external_jpeg(host) if host else None

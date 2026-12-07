@@ -111,8 +111,58 @@ def _install_requirements(root: Path) -> None:
         stamp.write_text(_sha256(requirements), encoding="utf-8")
 
 
+def confirm_pending_update() -> None:
+    """Marca ok só depois que esta versão subiu. restarting não fica para sempre."""
+    path = config_dir() / "update-request.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(data, dict) or data.get("status") != "restarting":
+        return
+    version = str(data.get("version") or "")
+    from . import APP_VERSION
+    if version == APP_VERSION:
+        _record(version, "ok")
+    else:
+        _record(version, "failed", "A versão em execução não é a que foi pedida.")
+
+
+def align_service_unit() -> None:
+    """Completa a unidade já instalada, sem reiniciar o serviço."""
+    if os.name == "nt":
+        return
+    unit = Path.home() / ".config" / "systemd" / "user" / "aditivahandy.service"
+    if not unit.is_file():
+        return
+    text = unit.read_text(encoding="utf-8")
+    original = text
+    if "Environment=PYTHONUNBUFFERED=1" in text and "HANDY_SUPERVISED=1" not in text:
+        text = text.replace(
+            "Environment=PYTHONUNBUFFERED=1\n",
+            "Environment=PYTHONUNBUFFERED=1\nEnvironment=HANDY_SUPERVISED=1\n",
+        )
+    if "Restart=on-failure" in text and "KillMode=" not in text:
+        text = text.replace(
+            "Restart=on-failure\n",
+            "Restart=on-failure\nKillMode=control-group\nTimeoutStopSec=20\n",
+        )
+    elif "KillMode=control-group" in text and "TimeoutStopSec=" not in text:
+        text = text.replace(
+            "KillMode=control-group\n",
+            "KillMode=control-group\nTimeoutStopSec=20\n",
+        )
+    if text == original:
+        return
+    unit.write_text(text, encoding="utf-8")
+    subprocess.run(["systemctl", "--user", "daemon-reload"], check=False, timeout=20)
+
+
 def _restart() -> None:
     time.sleep(2)
+    from .cameras import shutdown_runtime
+
+    shutdown_runtime()
     if os.environ.get("HANDY_SUPERVISED") == "1":
         os._exit(RESTART_EXIT_CODE)
     args = [sys.executable, "-m", "aditivahandy", *sys.argv[1:]]
